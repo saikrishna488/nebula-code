@@ -116,4 +116,9 @@ void TerminalSession::paste()
     terminal_->pasteClipboard();
 }
 
+void TerminalSession::sendCommand(const QString &command)
+{
+    terminal_->sendText(command + QLatin1Char('\n'));
+}
+
 } // namespace nebula

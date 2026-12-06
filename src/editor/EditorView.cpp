@@ -10,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QPixmap>
 #include <QStringList>
 #include <QTimer>
@@ -208,6 +209,8 @@ EditorView::EditorView(QWidget *parent)
     editor_->send(SCI_SETEOLMODE, SC_EOL_LF);
     editor_->send(SCI_SETUSETABS, false);
     editor_->send(SCI_SETTABWIDTH, 4);
+    editor_->send(SCI_SETEXTRAASCENT, 1);
+    editor_->send(SCI_SETEXTRADESCENT, 1);
     editor_->send(SCI_SETMULTIPLESELECTION, true);
     editor_->send(SCI_SETADDITIONALSELECTIONTYPING, true);
     editor_->send(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
@@ -246,6 +249,15 @@ EditorView::EditorView(QWidget *parent)
     });
 
     setDarkTheme(true);
+}
+
+int EditorView::indentWidth() const { return int(editor_->send(SCI_GETTABWIDTH)); }
+QString EditorView::lineEnding() const {
+    switch (editor_->send(SCI_GETEOLMODE)) {
+    case SC_EOL_CRLF: return QStringLiteral("CRLF");
+    case SC_EOL_CR: return QStringLiteral("CR");
+    default: return QStringLiteral("LF");
+    }
 }
 
 QByteArray EditorView::textUtf8() const
@@ -378,6 +390,7 @@ void EditorView::setLanguageForPath(const QString &path)
 
 void EditorView::shareDocumentFrom(EditorView &source)
 {
+    editor_->send(SCI_SETEOLMODE, source.editor_->send(SCI_GETEOLMODE));
     const auto document = source.editor_->send(SCI_GETDOCPOINTER);
     if (editor_->send(SCI_GETDOCPOINTER) == document)
         return;
@@ -400,6 +413,7 @@ void EditorView::setTheme(const EditorTheme &theme)
     editor_->send(SCI_STYLESETFORE, STYLE_DEFAULT, rgb(theme.foreground));
     editor_->send(SCI_STYLESETBACK, STYLE_DEFAULT, rgb(theme.background));
     editor_->sends(SCI_STYLESETFONT, STYLE_DEFAULT, theme.font.family().toUtf8().constData());
+    editor_->send(SCI_STYLESETWEIGHT, STYLE_DEFAULT, SC_WEIGHT_NORMAL);
     editor_->send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, qRound(theme.font.pointSizeF() * SC_FONT_SIZE_MULTIPLIER));
     editor_->send(SCI_STYLECLEARALL);
 
@@ -537,12 +551,29 @@ void EditorView::setTextWrapEnabled(bool enabled)
 
 void EditorView::setMinimapVisible(bool visible)
 {
+    minimapRequested_ = visible;
+    updateMinimapVisibility();
+}
+
+void EditorView::updateMinimapVisibility()
+{
+    const bool visible = minimapRequested_ && width() >= 520;
     minimap_->setVisible(visible);
     editor_->send(SCI_SETIDLESTYLING, visible && editor_->send(SCI_GETLEXER) > SCLEX_NULL
                   ? SC_IDLESTYLING_ALL : SC_IDLESTYLING_NONE);
     if (visible)
         minimap_->invalidate();
 }
+
+void EditorView::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    updateMinimapVisibility();
+}
+
+void EditorView::zoomIn() { editor_->send(SCI_ZOOMIN); }
+void EditorView::zoomOut() { editor_->send(SCI_ZOOMOUT); }
+void EditorView::resetZoom() { editor_->send(SCI_SETZOOM, 0); }
 
 void EditorView::addNextOccurrence()
 {

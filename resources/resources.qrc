@@ -1,1 +1,1 @@
-<RCC><qresource prefix="/nebula"><file>themes/dark.json</file><file>themes/light.json</file></qresource></RCC>
+<RCC><qresource prefix="/nebula"><file>themes/dark.json</file><file>themes/light.json</file><file>live_server.py</file><file>icons/tab-close.png</file></qresource></RCC>

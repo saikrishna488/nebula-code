@@ -21,6 +21,7 @@ public:
   void setWorkspace(const QString &root);
   void togglePage(bool sourceControl);
   bool showsSourceControl() const;
+  void refreshSourceControl();
   void setColors(const QColor &panel, const QColor &foreground,
                  const QColor &accent);
 
@@ -30,6 +31,8 @@ signals:
 
 private:
   QString selectedDirectory() const;
+  void selectPathWhenReady(const QString &path);
+  void trySelectPendingPath();
   void createEntry(const QString &parentDir, bool directory);
   void renameEntry(const QString &path);
   void deleteEntry(const QString &path);
@@ -37,6 +40,7 @@ private:
   void updateActionIcons(const QColor &foreground);
 
   QString root_;
+  QString pendingSelectPath_;
   std::function<void(const QString &)> openFile_;
   QLabel *heading_;
   QStackedWidget *pages_;

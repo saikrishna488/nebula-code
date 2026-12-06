@@ -72,6 +72,7 @@ public:
     setFixedSize(46, 46);
     setAutoRaise(true);
     setFocusPolicy(Qt::StrongFocus);
+    setCheckable(true);
     setToolTip(label);
     setAccessibleName(label);
     setEnabled(false);
@@ -97,6 +98,8 @@ public:
 
   void setActive(bool active) {
     active_ = active;
+    setChecked(active);
+    setAccessibleDescription(active ? tr("Selected") : QString());
     update();
   }
 

@@ -19,6 +19,7 @@ public:
     void setDarkTheme(bool dark);
     void copy();
     void paste();
+    void sendCommand(const QString &command);
 
 signals:
     void finished();

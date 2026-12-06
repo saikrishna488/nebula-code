@@ -41,11 +41,16 @@ public:
     void setMinimapVisible(bool visible);
     void setTextWrapEnabled(bool enabled);
     void addNextOccurrence();
+    void zoomIn();
+    void zoomOut();
+    void resetZoom();
     void toggleFold();
     bool findNext(const QString &text, bool backwards = false, bool caseSensitive = false, bool wholeWord = false);
     bool replaceCurrent(const QString &text, const QString &replacement, bool caseSensitive = false, bool wholeWord = false);
     qsizetype replaceAll(const QString &text, const QString &replacement, bool caseSensitive = false, bool wholeWord = false);
     void replaceRange(qsizetype startByte, qsizetype endByte, const QByteArray &text);
+    int indentWidth() const;
+    QString lineEnding() const;
     qsizetype cursorPosition() const;
     qsizetype cursorLine() const;
     qsizetype cursorColumn() const;
@@ -68,11 +73,16 @@ signals:
 
 private:
     void updateLineNumberWidth();
+    void updateMinimapVisibility();
 
     ScintillaEditBase *editor_;
     Minimap *minimap_;
     EditorTheme theme_;
     QString path_;
+    bool minimapRequested_ = false;
+
+protected:
+    void resizeEvent(class QResizeEvent *event) override;
 };
 
 } // namespace nebula

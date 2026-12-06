@@ -11,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QItemSelectionModel>
+#include <QKeySequence>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
@@ -108,9 +109,28 @@ Sidebar::Sidebar(const QString &root,
   auto *open = new QPushButton(tr("Open Folder…"));
   open->setObjectName("sidebarOpenFolder");
   emptyFiles->addWidget(open);
+  auto *recent = new QPushButton(tr("Open Recent Folder…"));
+  recent->setObjectName("sidebarOpenRecentFolder");
+  recent->setFlat(true);
+  emptyFiles->addWidget(recent);
+  const auto shortcut = [](const char *keys) {
+    return QKeySequence(QString::fromLatin1(keys)).toString(QKeySequence::NativeText);
+  };
+  auto *hints = new QLabel(tr("Quick Open  %1\nCommand Palette  %2\nOpen Folder  %3")
+                               .arg(shortcut("Ctrl+P"), shortcut("Ctrl+Shift+P"),
+                                    shortcut("Ctrl+Shift+O")));
+  hints->setObjectName("sidebarWelcomeHints");
+  hints->setTextFormat(Qt::PlainText);
+  hints->setContentsMargins(4, 12, 4, 0);
+  hints->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+  emptyFiles->addWidget(hints);
   emptyFiles->addStretch();
   files->addWidget(emptyExplorer_, 1);
   connect(open, &QPushButton::clicked, this, openFolder);
+  connect(recent, &QPushButton::clicked, this, [this] {
+    if (auto *action = parentWidget()->findChild<QAction *>("workspace.recent"))
+      action->trigger();
+  });
 
   folderHeader_ = new QWidget;
   folderHeader_->setObjectName("sidebarFolderHeader");
@@ -185,13 +205,20 @@ void Sidebar::setWorkspace(const QString &root) {
     return;
 
   root_ = root;
+  pendingSelectPath_.clear();
   auto *previousModel = tree_->model();
   auto *previousSelection = tree_->selectionModel();
   if (root.isEmpty()) {
     tree_->setModel(nullptr);
   } else {
     auto *model = new QFileSystemModel(tree_);
+    model->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::AllDirs |
+                     QDir::Hidden);
     tree_->setModel(model);
+    connect(model, &QFileSystemModel::rowsInserted, this,
+            [this] { trySelectPendingPath(); });
+    connect(model, &QFileSystemModel::directoryLoaded, this,
+            [this] { trySelectPendingPath(); });
     for (int col = 1; col < model->columnCount(); ++col)
       tree_->hideColumn(col);
     tree_->setRootIndex(model->setRootPath(root));
@@ -214,6 +241,11 @@ void Sidebar::setWorkspace(const QString &root) {
 
 bool Sidebar::showsSourceControl() const {
   return pages_->currentWidget() == git_;
+}
+
+void Sidebar::refreshSourceControl() {
+  if (isVisible() && showsSourceControl())
+    git_->scheduleRefresh();
 }
 
 void Sidebar::togglePage(bool sourceControl) {
@@ -321,14 +353,30 @@ void Sidebar::createEntry(const QString &parentDir, bool directory) {
     const QModelIndex parentIndex = model->index(parentDir);
     if (parentIndex.isValid())
       tree_->expand(parentIndex);
-    const QModelIndex index = model->index(targetPath);
-    if (index.isValid()) {
-      tree_->setCurrentIndex(index);
-      tree_->scrollTo(index);
-    }
   }
+  selectPathWhenReady(targetPath);
+  refreshSourceControl();
   if (!directory)
     openFile_(targetPath);
+}
+
+void Sidebar::selectPathWhenReady(const QString &path) {
+  pendingSelectPath_ = path;
+  trySelectPendingPath();
+}
+
+void Sidebar::trySelectPendingPath() {
+  if (pendingSelectPath_.isEmpty())
+    return;
+  auto *model = qobject_cast<QFileSystemModel *>(tree_->model());
+  if (!model)
+    return;
+  const QModelIndex index = model->index(pendingSelectPath_);
+  if (!index.isValid())
+    return;
+  tree_->setCurrentIndex(index);
+  tree_->scrollTo(index);
+  pendingSelectPath_.clear();
 }
 
 void Sidebar::renameEntry(const QString &path) {
@@ -358,13 +406,8 @@ void Sidebar::renameEntry(const QString &path) {
                          tr("Could not rename \"%1\".").arg(info.fileName()));
     return;
   }
-  if (auto *model = qobject_cast<QFileSystemModel *>(tree_->model())) {
-    const QModelIndex index = model->index(newPath);
-    if (index.isValid()) {
-      tree_->setCurrentIndex(index);
-      tree_->scrollTo(index);
-    }
-  }
+  selectPathWhenReady(newPath);
+  refreshSourceControl();
   emit pathRenamed(path, newPath);
 }
 
@@ -385,6 +428,7 @@ void Sidebar::deleteEntry(const QString &path) {
         tr("Could not move \"%1\" to Trash.").arg(info.fileName()));
     return;
   }
+  refreshSourceControl();
   emit pathDeleted(path);
 }
 

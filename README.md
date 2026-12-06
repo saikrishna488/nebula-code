@@ -2,6 +2,10 @@
 
 Nebula Code is an offline-first Qt Widgets editor for macOS (Intel and Apple Silicon) and Linux (x86-64 and ARM64). Each window contains a folder explorer, tabbed Scintilla editors, and an optional interactive terminal. A split shares its document and undo history with the original view. Each view keeps its own cursor and scroll position.
 
+Use File → Open Folder and Close Folder to switch workspaces. The Run toolbar executes the current Python, JavaScript, shell, C, or C++ file in the integrated terminal using locally installed tools; C and C++ files are compiled as standalone programs. Start Live Server opens the current HTML file on localhost and reloads it when workspace files change. Live Server requires Python 3 and stops when the folder is switched or the window closes.
+
+For multi-file projects, use **Tools → Configure Project Tasks** to save build and run shell commands and an optional working directory for the current workspace. **Build Project** and **Run Project** execute those commands in the integrated terminal. Relative working directories are resolved from the workspace root. Task settings are stored locally, so opening a project does not automatically execute its commands.
+
 Nebula Code has a small memory footprint. In the Linux benchmarks below, its process tree used a median of **35–70 MiB** across two file sizes and two architectures, about **94–97% less memory than VS Code** in the same runs.
 
 ## Screenshots
@@ -96,6 +100,8 @@ Use **File → Open Folder** or **Open Recent Folder** to switch workspaces in t
 Right-click a tab to choose **Split Left**, **Split Right**, **Move to New Window**, or **Close Tab**. Moving a tab keeps its unsaved edits, undo history, and split views.
 
 **View → Text Wrap** is enabled by default and wraps long lines to fit the editor width. Changes to this preference apply to open windows and persist across restarts.
+
+Use **⌘+**, **⌘−**, and **⌘0** (Ctrl on Linux) to adjust or reset the active editor's zoom. When the minimap is enabled, it hides automatically in narrow editor panes and returns when there is room.
 
 Files use UTF-8. Saving preserves existing BOMs and line endings, checks for changes since the file was loaded, and atomically replaces the target. **File → Reload from Disk** reads the latest contents. Closing a modified tab offers to save or discard its edits. The main workspace window records its file tabs, active document, split sizes, and cursor positions for the next session.
 

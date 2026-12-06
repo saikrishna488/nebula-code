@@ -1,19 +1,57 @@
 #include "GitPanel.h"
 
+#include <QDir>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QGridLayout>
+#include <QHideEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSet>
+#include <QShowEvent>
 #include <QSplitter>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
 
 namespace nebula {
+namespace {
+
+constexpr int kMaxWatchedDirs = 128;
+constexpr int kMaxWatchedFiles = 64;
+
+bool skipGitWatchDir(const QString &name)
+{
+    return name == QStringLiteral(".git") || name == QStringLiteral("build")
+        || name == QStringLiteral("node_modules") || name == QStringLiteral("__pycache__");
+}
+
+void syncWatcherList(QFileSystemWatcher *watcher, const QStringList &current, const QSet<QString> &wanted)
+{
+    QStringList remove;
+    for (const QString &path : current) {
+        if (!wanted.contains(path))
+            remove.append(path);
+    }
+    if (!remove.isEmpty())
+        watcher->removePaths(remove);
+
+    QStringList add;
+    for (const QString &path : wanted) {
+        if (!current.contains(path))
+            add.append(path);
+    }
+    if (!add.isEmpty())
+        watcher->addPaths(add);
+}
+
+} // namespace
 
 GitPanel::GitPanel(QWidget *parent)
     : QWidget(parent), repository_(new GitRepository(this)),
@@ -23,8 +61,12 @@ GitPanel::GitPanel(QWidget *parent)
       unstage_(new QPushButton(tr("Unstage"), this)),
       stagedDiff_(new QPushButton(tr("Staged Diff"), this)),
       unstagedDiff_(new QPushButton(tr("Unstaged Diff"), this)),
-      commit_(new QPushButton(tr("Commit"), this))
+      commit_(new QPushButton(tr("Commit"), this)),
+      watcher_(new QFileSystemWatcher(this)),
+      refreshTimer_(new QTimer(this))
 {
+    refreshTimer_->setSingleShot(true);
+    refreshTimer_->setInterval(120);
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     error_->setTextFormat(Qt::PlainText);
@@ -121,6 +163,22 @@ GitPanel::GitPanel(QWidget *parent)
         error_->hide();
         repository_->commit(message_->text());
     });
+    connect(watcher_, &QFileSystemWatcher::directoryChanged, this, [this] { scheduleRefresh(); });
+    connect(watcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
+        if (QFileInfo::exists(path) && !watcher_->files().contains(path))
+            watcher_->addPath(path);
+        scheduleRefresh();
+    });
+    connect(refreshTimer_, &QTimer::timeout, this, [this] {
+        if (!isVisible() || repository_->workspace().isEmpty())
+            return;
+        if (repository_->busy()) {
+            pendingRefresh_ = true;
+            return;
+        }
+        error_->hide();
+        repository_->refresh();
+    });
     updateControls();
 }
 
@@ -131,12 +189,39 @@ void GitPanel::setWorkspace(const QString &root)
             error_->hide();
             repository_->refresh();
         }
+        syncWatchers();
         return;
     }
     diff_->clear();
     message_->clear();
     error_->hide();
+    pendingRefresh_ = false;
+    refreshTimer_->stop();
     repository_->setWorkspace(root);
+    syncWatchers();
+}
+
+void GitPanel::scheduleRefresh()
+{
+    if (!isVisible() || repository_->workspace().isEmpty())
+        return;
+    refreshTimer_->start();
+}
+
+void GitPanel::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    syncWatchers();
+    if (!repository_->workspace().isEmpty() && !repository_->busy())
+        scheduleRefresh();
+}
+
+void GitPanel::hideEvent(QHideEvent *event)
+{
+    refreshTimer_->stop();
+    pendingRefresh_ = false;
+    QWidget::hideEvent(event);
+    syncWatchers();
 }
 
 const GitEntry *GitPanel::selectedEntry() const
@@ -150,31 +235,61 @@ const GitEntry *GitPanel::selectedEntry() const
 
 void GitPanel::updateStatus(const QList<GitEntry> &entries)
 {
-    const auto *current = selectedEntry();
-    const QString selected = current ? current->path : QString{};
-    files_->clear();
-    diff_->clear();
-    entries_ = entries;
-    for (qsizetype index = 0; index < entries_.size(); ++index) {
-        const auto &entry = entries_.at(index);
-        const QString path = entry.originalPath.isEmpty() ? entry.path
-            : tr("%1 → %2").arg(entry.originalPath, entry.path);
-        auto *item = new QTreeWidgetItem(files_, {QString(entry.index), QString(entry.workTree), path});
-        item->setData(0, Qt::UserRole, index);
-        item->setToolTip(2, path);
-        if (entry.path == selected)
-            files_->setCurrentItem(item);
+    if (entries != entries_ || files_->topLevelItemCount() != 2) {
+        const auto *current = selectedEntry();
+        const QString selected = current ? current->path : QString{};
+        files_->clear();
+        diff_->clear();
+        entries_ = entries;
+        int stagedCount = 0;
+        int unstagedCount = 0;
+        for (const auto &entry : entries_) {
+            stagedCount += entry.staged();
+            unstagedCount += entry.unstaged();
+        }
+        auto *stagedGroup = new QTreeWidgetItem(files_,
+            {tr("Staged Changes (%1)").arg(stagedCount), QString{}, QString{}});
+        stagedGroup->setData(0, Qt::UserRole, -1);
+        stagedGroup->setFlags(Qt::ItemIsEnabled);
+        stagedGroup->setFirstColumnSpanned(true);
+        stagedGroup->setExpanded(true);
+        auto *unstagedGroup = new QTreeWidgetItem(files_,
+            {tr("Changes (%1)").arg(unstagedCount), QString{}, QString{}});
+        unstagedGroup->setData(0, Qt::UserRole, -1);
+        unstagedGroup->setFlags(Qt::ItemIsEnabled);
+        unstagedGroup->setFirstColumnSpanned(true);
+        unstagedGroup->setExpanded(true);
+        for (qsizetype index = 0; index < entries_.size(); ++index) {
+            const auto &entry = entries_.at(index);
+            const QString path = entry.originalPath.isEmpty() ? entry.path
+                : tr("%1 → %2").arg(entry.originalPath, entry.path);
+            auto addEntry = [&](QTreeWidgetItem *group) {
+                auto *item = new QTreeWidgetItem(group, {QString(entry.index), QString(entry.workTree), path});
+                item->setData(0, Qt::UserRole, index);
+                item->setToolTip(2, path);
+                if (entry.path == selected)
+                    files_->setCurrentItem(item);
+            };
+            if (entry.staged()) addEntry(stagedGroup);
+            if (entry.unstaged()) addEntry(unstagedGroup);
+        }
     }
     if (!repository_->root().isEmpty()) {
         status_->setText(entries_.isEmpty() ? tr("Working tree clean.")
             : tr("%n changed file(s)", nullptr, entries_.size()));
     }
     updateControls();
+    syncWatchers();
 }
 
 void GitPanel::updateControls()
 {
     const bool available = !repository_->busy();
+    if (available && pendingRefresh_ && isVisible() && !repository_->workspace().isEmpty()) {
+        pendingRefresh_ = false;
+        repository_->refresh();
+        return;
+    }
     const auto *entry = selectedEntry();
     refresh_->setEnabled(available);
     stage_->setEnabled(available && entry && entry->unstaged());
@@ -183,7 +298,59 @@ void GitPanel::updateControls()
     unstagedDiff_->setEnabled(stage_->isEnabled());
     const bool hasStaged = std::any_of(entries_.cbegin(), entries_.cend(),
                                        [](const GitEntry &item) { return item.staged(); });
-    commit_->setEnabled(available && hasStaged && !message_->text().trimmed().isEmpty());
+    const bool hasMessage = !message_->text().trimmed().isEmpty();
+    commit_->setEnabled(available && hasStaged && hasMessage);
+    commit_->setToolTip(!available ? tr("Git is busy.")
+        : !hasStaged ? tr("Stage at least one change before committing.")
+        : !hasMessage ? tr("Enter a commit message.") : tr("Commit staged changes."));
+}
+
+void GitPanel::syncWatchers()
+{
+    if (!isVisible() || repository_->workspace().isEmpty()) {
+        syncWatcherList(watcher_, watcher_->directories(), {});
+        syncWatcherList(watcher_, watcher_->files(), {});
+        return;
+    }
+
+    const QString base = repository_->root().isEmpty() ? repository_->workspace() : repository_->root();
+    QSet<QString> wantedDirs;
+    QStringList queue{base};
+    while (!queue.isEmpty() && wantedDirs.size() < kMaxWatchedDirs) {
+        const QString dirPath = queue.takeFirst();
+        if (!QFileInfo(dirPath).isDir())
+            continue;
+        wantedDirs.insert(dirPath);
+        const QDir dir(dirPath);
+        for (const QFileInfo &entry : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden, QDir::Name)) {
+            if (entry.isSymLink() || skipGitWatchDir(entry.fileName()))
+                continue;
+            queue.append(entry.filePath());
+        }
+    }
+
+    QSet<QString> wantedFiles;
+    const QDir baseDir(base);
+    for (const QString &gitDir : {QStringLiteral(".git"), QStringLiteral(".git/refs/heads")}) {
+        const QString path = baseDir.filePath(gitDir);
+        if (QFileInfo(path).isDir() && wantedDirs.size() < kMaxWatchedDirs)
+            wantedDirs.insert(path);
+    }
+    for (const QString &gitFile : {QStringLiteral(".git/index"), QStringLiteral(".git/HEAD")}) {
+        const QString path = baseDir.filePath(gitFile);
+        if (QFileInfo::exists(path))
+            wantedFiles.insert(path);
+    }
+    for (const GitEntry &entry : entries_) {
+        if (wantedFiles.size() >= kMaxWatchedFiles)
+            break;
+        const QString path = baseDir.filePath(entry.path);
+        if (QFileInfo(path).isFile())
+            wantedFiles.insert(path);
+    }
+
+    syncWatcherList(watcher_, watcher_->directories(), wantedDirs);
+    syncWatcherList(watcher_, watcher_->files(), wantedFiles);
 }
 
 }

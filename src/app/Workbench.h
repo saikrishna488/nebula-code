@@ -3,14 +3,20 @@
 #include "Commands.h"
 #include "workspace/Workspace.h"
 #include <QMainWindow>
+#include <QDateTime>
+#include <QHash>
 #include <QPointer>
+#include <QSet>
 #include <QSplitter>
 
+class QLabel;
 class QFileSystemModel;
+class QFileSystemWatcher;
 class QTreeView;
 class QDockWidget;
 class QTabWidget;
 class QTimer;
+class QProcess;
 namespace nebula {
 class EditorView;
 class Sidebar;
@@ -55,6 +61,8 @@ private:
   void showPinnedTabMenu(const QPoint &position);
   void moveTabToNewWindow(DocumentTab *tab);
   void updateTitle(DocumentTab *tab);
+  void updateStatus();
+  void updatePaneStyles();
   bool save(DocumentTab *tab);
   bool canClose(DocumentTab *tab);
   void closeTab(int index);
@@ -72,15 +80,24 @@ private:
   void showFindInFiles();
   void goToLine();
   void toggleTerminal();
+  void runFile();
+  void configureProjectTasks();
+  void runProjectTask(const QString &kind);
+  void toggleLiveServer();
   void updateLanguage(DocumentTab *tab);
   enum class LanguageAction { Completion, Definition, References };
   void requestLanguage(LanguageAction operation);
+  void syncWatchedFiles();
+  void pollWatchedFiles();
+  void processChangedFiles();
+  void applyLoadedFile(DocumentTab *tab, FileState file, bool preserveCursor);
   void report(const QString &message);
   QString root_;
   QString theme_;
   QJsonObject settings_;
   Commands commands_;
   QTabWidget *tabs_;
+  QLabel *documentStatus_ = nullptr;
   QSplitter *editorArea_;
   QTabWidget *pinnedPane_ = nullptr;
   DocumentTab *pinnedTab_ = nullptr;
@@ -93,11 +110,20 @@ private:
   QDockWidget *findDock_;
   QDockWidget *searchDock_;
   TerminalSession *terminal_ = nullptr;
+  QProcess *liveServer_ = nullptr;
 
+  QFileSystemWatcher *fileWatcher_ = nullptr;
+  QTimer *fileChangeTimer_ = nullptr;
+  QTimer *filePollTimer_ = nullptr;
+  QSet<QString> pendingChangedFiles_;
+  QSet<QString> missingOnDiskPaths_;
+  QSet<QString> externalConflictPaths_;
+  QHash<QString, QDateTime> watchedFileTimes_;
+  QHash<QString, qint64> watchedFileSizes_;
   LspClient *lsp_;
   LspPanel *language_;
   FindInFilesPanel *findInFiles_;
-  bool minimap_ = true;
+  bool minimap_ = false;
   bool rememberWorkspace_ = true;
 };
 } // namespace nebula

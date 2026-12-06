@@ -16,9 +16,14 @@
 #include <QPushButton>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QLabel>
+#include <QGraphicsOpacityEffect>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QProcess>
+#include <QSaveFile>
+#include <QStatusBar>
 #include <QSpinBox>
 #include <QSignalSpy>
 #include <QStandardPaths>
@@ -29,11 +34,35 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTreeWidget>
 
 using namespace nebula;
 class WorkbenchTest : public QObject {
   Q_OBJECT
 private slots:
+  void projectTasksAreSavedPerWorkspace() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("NEBULA_CONFIG_DIR", dir.filePath("config").toUtf8());
+    Workbench window(dir.path());
+    auto *configure = window.findChild<QAction *>("tasks.configure");
+    QVERIFY(configure);
+    QTimer::singleShot(0, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      QVERIFY(dialog);
+      dialog->findChild<QLineEdit *>("projectBuildCommand")->setText("cmake --build build");
+      dialog->findChild<QLineEdit *>("projectRunCommand")->setText("./app --verbose");
+      dialog->findChild<QLineEdit *>("projectWorkingDirectory")->setText("build");
+      dialog->accept();
+    });
+    configure->trigger();
+    const auto project = readJson(storagePath("project-tasks.json"))
+                             .value(QFileInfo(dir.path()).canonicalFilePath()).toObject();
+    QCOMPARE(project.value("build").toString(), QString("cmake --build build"));
+    QCOMPARE(project.value("run").toString(), QString("./app --verbose"));
+    QCOMPARE(project.value("directory").toString(), QString("build"));
+  }
+
   void textWrapPreferenceIsSharedAndPersistent() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -60,6 +89,39 @@ private slots:
     otherAction->trigger();
     QVERIFY(action->isChecked());
     QVERIFY(reopenedAction->isChecked());
+  }
+
+  void documentStatusAndTabHover() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("NEBULA_CONFIG_DIR", dir.filePath("config").toUtf8());
+    QFile file(dir.filePath("sample.py"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("first\r\nsecond\r\n");
+    file.close();
+    Workbench window(dir.path());
+    window.show();
+    QVERIFY(window.openFile(file.fileName()));
+    auto *status = window.findChild<QLabel *>("documentStatus");
+    QVERIFY(status);
+    QVERIFY(status->text().contains("Python"));
+    QVERIFY(status->text().contains("CRLF"));
+    QVERIFY(status->text().contains("UTF-8"));
+    QVERIFY(status->text().contains("Spaces: 4"));
+    auto *tabs = window.findChild<QTabWidget *>();
+    QVERIFY(tabs);
+    auto *bar = tabs->tabBar();
+    const int index = tabs->currentIndex();
+    QWidget *close = bar->tabButton(index, QTabBar::RightSide);
+    if (!close) close = bar->tabButton(index, QTabBar::LeftSide);
+    QVERIFY(close);
+    auto *effect = qobject_cast<QGraphicsOpacityEffect *>(close->graphicsEffect());
+    QVERIFY(effect);
+    QTest::mouseMove(bar, bar->tabRect(index).center());
+    QCOMPARE(effect->opacity(), 1.0);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(bar, &leave);
+    QCOMPARE(effect->opacity(), 1.0); // Keep the active tab's close action visible.
   }
 
   void displaysCredits() {
@@ -431,6 +493,42 @@ private slots:
     QVERIFY(!open->isVisible());
   }
 
+  void closeFolderPromptsAndRestoresSession() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("NEBULA_CONFIG_DIR", dir.filePath("config").toUtf8());
+    const QString path = dir.filePath("sample.txt");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("sample\n"), 7);
+    file.close();
+
+    Workbench window(dir.path());
+    window.show();
+    QVERIFY(window.openFile(path));
+    auto *tabs = window.findChild<QTabWidget *>();
+    auto *tab = static_cast<DocumentTab *>(tabs->currentWidget());
+    tab->primary->replaceRange(0, 6, "edited");
+    auto *close = window.findChild<QAction *>("workspace.close");
+    QVERIFY(close && close->isEnabled());
+    QTimer::singleShot(0, &window, [] {
+      if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+        box->done(QMessageBox::Cancel);
+    });
+    close->trigger();
+    QCOMPARE(tabs->currentWidget(), tab);
+    QVERIFY(tab->primary->isModified());
+    tab->primary->undo();
+    close->trigger();
+    QVERIFY(!close->isEnabled());
+    QVERIFY(window.findChild<QPushButton *>("sidebarOpenFolder")->isVisible());
+    QCOMPARE(tabs->count(), 1);
+    QVERIFY(static_cast<DocumentTab *>(tabs->currentWidget())->file.path.isEmpty());
+    QVERIFY(window.switchWorkspace(dir.path()));
+    QCOMPARE(static_cast<DocumentTab *>(tabs->currentWidget())->file.path,
+             normalizedPath(path));
+  }
+
   void recentFolderSwitchKeepsWindowAndRestoresSessions() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -695,6 +793,169 @@ private slots:
     emit tree->customContextMenuRequested(
         tree->visualRect(renamedIndex).center());
     QVERIFY(QApplication::clipboard()->text().endsWith("/notes/renamed.md"));
+  }
+
+  void showsDotfilesAndUpdatesInstantly() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QFileInfo(dir.path()).canonicalFilePath();
+    qputenv("NEBULA_CONFIG_DIR", dir.filePath("config").toUtf8());
+    QVERIFY(QDir().mkpath(root + "/.hidden"));
+    QVERIFY(QDir().mkpath(root + "/.git"));
+
+    auto writeFile = [](const QString &path, const QByteArray &data) {
+      QFile file(path);
+      if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+      return file.write(data) == data.size();
+    };
+    QVERIFY(writeFile(root + "/.env", "DOTENV_SECRET=1\n"));
+    QVERIFY(writeFile(root + "/.hidden/secret.txt", "top secret\n"));
+    QVERIFY(writeFile(root + "/.git/config", "[core]\n"));
+    const QString notesPath = root + "/notes.txt";
+    QVERIFY(writeFile(notesPath, "line one\nline two\n"));
+
+    Workbench window(root);
+    window.show();
+    QCoreApplication::processEvents();
+
+    auto *tree = window.findChild<QTreeView *>("workspaceFiles");
+    QVERIFY(tree);
+    auto *model = qobject_cast<QFileSystemModel *>(tree->model());
+    QVERIFY(model);
+
+    // Dotfiles and dotfolders appear in Explorer.
+    QTRY_VERIFY(model->index(root + "/.env").isValid());
+    QTRY_VERIFY(model->index(root + "/.hidden").isValid());
+    tree->expand(model->index(root + "/.hidden"));
+    QTRY_VERIFY(model->index(root + "/.hidden/secret.txt").isValid());
+
+    // Externally created dotfiles and dotfolders appear automatically.
+    QVERIFY(QDir().mkpath(root + "/.newdir"));
+    QVERIFY(writeFile(root + "/.newdot", "hello\n"));
+    QTRY_VERIFY(model->index(root + "/.newdir").isValid());
+    QTRY_VERIFY(model->index(root + "/.newdot").isValid());
+
+    // Open file updates automatically on external write and atomic save.
+    QVERIFY(window.openFile(notesPath));
+    auto *tabs = window.findChild<QTabWidget *>();
+    QTRY_COMPARE(tabs->count(), 1);
+    auto *tab = static_cast<DocumentTab *>(tabs->currentWidget());
+    tab->primary->goToLineColumn(1, 3);
+
+    QVERIFY(writeFile(notesPath, "line one\nline updated\n"));
+    QTRY_COMPARE(tab->primary->textUtf8(),
+                 QByteArray("line one\nline updated\n"));
+    QVERIFY(!tab->primary->isModified());
+    QCOMPARE(tab->primary->cursorLine(), qsizetype{1});
+    QCOMPARE(tab->primary->cursorColumn(), qsizetype{3});
+
+    QSaveFile atomicOut(notesPath);
+    QVERIFY(atomicOut.open(QIODevice::WriteOnly));
+    QCOMPARE(atomicOut.write("line one\natomic updated\n"), 24);
+    QVERIFY(atomicOut.commit());
+    QTRY_COMPARE(tab->primary->textUtf8(),
+                 QByteArray("line one\natomic updated\n"));
+    QVERIFY(!tab->primary->isModified());
+
+    // Unsaved local edits are preserved when disk changes.
+    tab->primary->replaceRange(0, 4, "edited");
+    QVERIFY(tab->primary->isModified());
+    QVERIFY(writeFile(notesPath, "external overwrite\n"));
+    QTRY_VERIFY(window.statusBar()->currentMessage().contains("changed on disk"));
+    QVERIFY(tab->primary->textUtf8().startsWith("edited"));
+
+    // Deletion is reported while preserving the in-memory buffer.
+    QVERIFY(QFile::remove(notesPath));
+    QTRY_VERIFY(window.statusBar()->currentMessage().contains("removed from disk"));
+    QVERIFY(tab->primary->textUtf8().startsWith("edited"));
+
+    // Quick Open finds files in dotfolders and excludes .git internals.
+    auto *quickOpen = window.findChild<QAction *>("workspace.quickOpen");
+    QVERIFY(quickOpen);
+    QStringList gitMatches;
+    QTimer::singleShot(0, &window, [&] {
+      auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      QVERIFY(dialog);
+      auto *query = dialog->findChild<QLineEdit *>();
+      auto *list = dialog->findChild<QListWidget *>();
+      QVERIFY(query && list);
+      query->setText(".git/config");
+      for (int i = 0; i < list->count(); ++i)
+        gitMatches << list->item(i)->text();
+      query->setText("secret.txt");
+      dialog->accept();
+    });
+    quickOpen->trigger();
+    QVERIFY(gitMatches.isEmpty());
+    QTRY_COMPARE(tabs->count(), 2);
+    tab = static_cast<DocumentTab *>(tabs->currentWidget());
+    QVERIFY(tab->file.path.endsWith("/.hidden/secret.txt"));
+
+    // Find in Files searches inside dotfiles too.
+    window.findChild<QAction *>("workspace.findInFiles")->trigger();
+    auto *dock = window.findChild<QDockWidget *>("Find in Files");
+    QVERIFY(dock);
+    auto *query = dock->findChild<QLineEdit *>("findInFilesQuery");
+    auto *results = dock->findChild<QListWidget *>("findInFilesResults");
+    QVERIFY(query && results);
+    query->setText("DOTENV_SECRET");
+    QMetaObject::invokeMethod(query, "returnPressed");
+    QTRY_COMPARE(results->count(), 1);
+    QVERIFY(results->item(0)->text().contains(".env:1:"));
+  }
+
+  void sourceControlRefreshesOnFileChanges() {
+    const QString git = QStandardPaths::findExecutable("git");
+    if (git.isEmpty())
+      QSKIP("Git is required for Source Control auto-refresh test.");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = QFileInfo(dir.path()).canonicalFilePath();
+    qputenv("NEBULA_CONFIG_DIR", dir.filePath("config").toUtf8());
+
+    auto runGit = [&](const QStringList &args) {
+      QProcess process;
+      process.setWorkingDirectory(root);
+      process.start(git, args);
+      if (!process.waitForFinished(5000))
+        return false;
+      return process.exitStatus() == QProcess::NormalExit &&
+             process.exitCode() == 0;
+    };
+    QVERIFY(runGit({"init"}));
+    QVERIFY(runGit({"config", "user.name", "Nebula Test"}));
+    QVERIFY(runGit({"config", "user.email", "test@example.com"}));
+
+    QFile initial(root + "/initial.txt");
+    QVERIFY(initial.open(QIODevice::WriteOnly));
+    QCOMPARE(initial.write("v1\n"), 3);
+    initial.close();
+    QVERIFY(runGit({"add", "initial.txt"}));
+    QVERIFY(runGit({"commit", "-m", "init"}));
+
+    Workbench window(root);
+    window.show();
+    window.findChild<QAction *>("view.git")->trigger();
+    auto *sidebar = window.findChild<QDockWidget *>("WorkspaceSidebar");
+    auto *gitTree = sidebar->findChild<QTreeWidget *>();
+    QVERIFY(gitTree);
+    QTRY_VERIFY(gitTree->isVisible());
+    QCOMPARE(gitTree->topLevelItemCount(), 2);
+    QCOMPARE(gitTree->topLevelItem(0)->childCount(), 0);
+    QCOMPARE(gitTree->topLevelItem(1)->childCount(), 0);
+
+    QFile added(root + "/added.txt");
+    QVERIFY(added.open(QIODevice::WriteOnly));
+    QCOMPARE(added.write("new\n"), 4);
+    added.close();
+    QFile dotenv(root + "/.env");
+    QVERIFY(dotenv.open(QIODevice::WriteOnly));
+    QCOMPARE(dotenv.write("KEY=1\n"), 6);
+    dotenv.close();
+
+    QTRY_COMPARE(gitTree->topLevelItem(1)->childCount(), 2);
   }
 };
 QTEST_MAIN(WorkbenchTest)

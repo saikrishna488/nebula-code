@@ -20,6 +20,7 @@ struct GitEntry {
     bool untracked() const { return index == u'?' && workTree == u'?'; }
     bool staged() const { return !untracked() && index != u' '; }
     bool unstaged() const { return workTree != u' '; }
+    bool operator==(const GitEntry &) const = default;
 };
 
 class GitRepository : public QObject {

@@ -23,7 +23,7 @@ constexpr int kMaxSearchMatches = 1000;
 constexpr qint64 kMaxSearchFileBytes = 2 * 1024 * 1024;
 
 bool shouldSkipDir(const QString &name) {
-  return name.startsWith('.') || name == QStringLiteral("build") ||
+  return name == QStringLiteral(".git") || name == QStringLiteral("build") ||
          name == QStringLiteral("node_modules") ||
          name == QStringLiteral("__pycache__");
 }
@@ -37,7 +37,8 @@ QStringList collectWorkspaceFiles(const QString &root) {
   while (!dirs.isEmpty() && files.size() < kMaxIndexedFiles) {
     const QDir dir(dirs.takeLast());
     for (const QFileInfo &entry :
-         dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+         dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot |
+                               QDir::Hidden,
                            QDir::Name)) {
       if (entry.isSymLink())
         continue;

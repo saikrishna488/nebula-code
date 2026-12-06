@@ -16,8 +16,17 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDockWidget>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFile>
 #include <QFileDialog>
+#include <QFileSystemWatcher>
+#include <QFormLayout>
 #include <QHBoxLayout>
+#include <QGraphicsOpacityEffect>
+#include <QLabel>
+#include <QMouseEvent>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QLineEdit>
@@ -25,13 +34,76 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QProcess>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolBar>
+#include <QUrl>
 
 namespace nebula {
 namespace {
+class HoverTabBar final : public QTabBar {
+public:
+  explicit HoverTabBar(QWidget *parent = nullptr) : QTabBar(parent) {
+    setMouseTracking(true);
+    connect(this, &QTabBar::currentChanged, this,
+            [this] { refreshButtons(); });
+  }
+protected:
+  void tabInserted(int index) override {
+    QTabBar::tabInserted(index);
+    refreshButtons();
+  }
+  void mouseMoveEvent(QMouseEvent *event) override {
+    hovered_ = tabAt(event->pos());
+    refreshButtons();
+    QTabBar::mouseMoveEvent(event);
+  }
+  void leaveEvent(QEvent *event) override {
+    hovered_ = -1;
+    refreshButtons();
+    QTabBar::leaveEvent(event);
+  }
+private:
+  void refreshButtons() {
+    for (int i = 0; i < count(); ++i) {
+      for (auto side : {QTabBar::LeftSide, QTabBar::RightSide}) {
+        if (auto *button = tabButton(i, side)) {
+          auto *effect = qobject_cast<QGraphicsOpacityEffect *>(button->graphicsEffect());
+          if (!effect) {
+            effect = new QGraphicsOpacityEffect(button);
+            button->setGraphicsEffect(effect);
+          }
+          effect->setOpacity(i == hovered_ || i == currentIndex() ? 1.0 : 0.0);
+        }
+      }
+    }
+  }
+  int hovered_ = -1;
+};
+class EditorTabs final : public QTabWidget {
+public:
+  EditorTabs() { setTabBar(new HoverTabBar(this)); }
+};
+QString languageName(const QString &path) {
+  const QFileInfo file(path);
+  const QString ext = file.suffix().toLower();
+  if (file.fileName().compare("CMakeLists.txt", Qt::CaseInsensitive) == 0 || ext == "cmake") return "CMake";
+  if (QStringList{"c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "ipp", "inl", "m", "mm"}.contains(ext)) return "C / C++";
+  if (ext == "py" || ext == "pyw") return "Python";
+  if (ext == "json" || ext == "jsonc") return "JSON";
+  if (ext == "md" || ext == "markdown") return "Markdown";
+  if (QStringList{"sh", "bash", "zsh"}.contains(ext)) return "Shell";
+  if (ext == "yml" || ext == "yaml") return "YAML";
+  if (ext == "rs") return "Rust";
+  if (ext == "html" || ext == "htm") return "HTML";
+  if (ext == "xml" || ext == "svg") return "XML";
+  if (ext == "css") return "CSS";
+  if (ext == "diff" || ext == "patch") return "Diff";
+  return QObject::tr("Plain Text");
+}
 EditorTheme colors(const QJsonObject &obj) {
   const auto color = [&](const char *key) {
     return QColor(obj[key].toString());
@@ -52,6 +124,11 @@ QString titleFor(const DocumentTab *tab) {
   return tab->file.path.isEmpty() ? QObject::tr("Untitled")
                                   : QFileInfo(tab->file.path).fileName();
 }
+QString shellQuote(const QString &value) {
+  QString escaped = value;
+  escaped.replace("'", "'\\''");
+  return "'" + escaped + "'";
+}
 } // namespace
 
 Workbench::Workbench(const QString &root) : Workbench(root, true) {}
@@ -66,8 +143,8 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
   setAttribute(Qt::WA_DeleteOnClose);
   resize(1040, 700);
   theme_ = settings_["theme"].toString("light");
-  minimap_ = settings_["minimap"].toBool(true);
-  tabs_ = new QTabWidget;
+  minimap_ = settings_["minimap"].toBool(false);
+  tabs_ = new EditorTabs;
   tabs_->setDocumentMode(true);
   tabs_->setMovable(true);
   tabs_->setTabsClosable(true);
@@ -89,6 +166,7 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
     commands_.refresh();
   });
   editorArea_ = new QSplitter;
+  editorArea_->setHandleWidth(8);
   editorArea_->setChildrenCollapsible(false);
   editorArea_->addWidget(tabs_);
   setCentralWidget(editorArea_);
@@ -124,6 +202,7 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
                 updateTitle(tab);
               }
             }
+            syncWatchedFiles();
           });
   connect(sidebar_, &Sidebar::pathDeleted, this, [this](const QString &path) {
     const QString norm = normalizedPath(path);
@@ -138,7 +217,7 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
   });
   addDockWidget(Qt::LeftDockWidgetArea, sidebar_);
   setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
-  resizeDocks({sidebar_}, {248}, Qt::Horizontal);
+  resizeDocks({sidebar_}, {200}, Qt::Horizontal);
   activity_ = new ActivityBar(this);
   addToolBar(Qt::LeftToolBarArea, activity_);
   language_ = new LspPanel;
@@ -215,6 +294,9 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
             }
             menu->popup(view->mapToGlobal(view->rect().center()));
           });
+  documentStatus_ = new QLabel(this);
+  documentStatus_->setObjectName("documentStatus");
+  statusBar()->addPermanentWidget(documentStatus_);
   setupCommands();
   for (const auto *id : {"view.explorer", "view.git", "edit.find",
                          "view.terminal", "workbench.settings"})
@@ -237,6 +319,36 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
   });
   connect(qApp, &QApplication::focusChanged, this,
           [this] { commands_.refresh(); });
+  fileWatcher_ = new QFileSystemWatcher(this);
+  fileChangeTimer_ = new QTimer(this);
+  fileChangeTimer_->setSingleShot(true);
+  // Editors and build tools often truncate and rewrite a file in several
+  // steps. Wait for the burst to settle before reading the new contents.
+  fileChangeTimer_->setInterval(120);
+  connect(fileWatcher_, &QFileSystemWatcher::fileChanged, this,
+          [this](const QString &path) {
+            pendingChangedFiles_.insert(path);
+            fileChangeTimer_->start();
+          });
+  connect(fileWatcher_, &QFileSystemWatcher::directoryChanged, this,
+          [this](const QString &dir) {
+            for (int i = 0; i < tabs_->count(); ++i) {
+              auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
+              if (tab->file.path.isEmpty())
+                continue;
+              if (QFileInfo(tab->file.path).absolutePath() == dir) {
+                pendingChangedFiles_.insert(tab->file.path);
+                fileChangeTimer_->start();
+              }
+            }
+          });
+  connect(fileChangeTimer_, &QTimer::timeout, this,
+          &Workbench::processChangedFiles);
+  filePollTimer_ = new QTimer(this);
+  filePollTimer_->setInterval(500);
+  connect(filePollTimer_, &QTimer::timeout, this,
+          &Workbench::pollWatchedFiles);
+  filePollTimer_->start();
   if (restoreWorkspace) {
     restoreSession(true);
     if (!tabs_->count())
@@ -266,26 +378,33 @@ Workbench *Workbench::openWorkspace(const QString &path) {
 }
 
 bool Workbench::switchWorkspace(const QString &path) {
-  if (path.isEmpty())
-    return false;
   const QFileInfo folder(path);
-  if (!folder.isDir() || !folder.isReadable()) {
+  if (!path.isEmpty() && (!folder.isDir() || !folder.isReadable())) {
     report(tr("Cannot open folder %1").arg(path));
     return false;
   }
-  const QString nextRoot = normalizedPath(path);
+  const QString nextRoot = path.isEmpty() ? QString{} : normalizedPath(path);
   if (nextRoot == root_)
     return true;
 
   if (terminal_ && QMessageBox::question(
                        this, tr("Switch Folder"),
-                       tr("Close this workspace’s terminal and switch to %1?")
-                           .arg(folder.fileName()),
+                       path.isEmpty()
+                           ? tr("Close this workspace’s terminal and folder?")
+                           : tr("Close this workspace’s terminal and switch to %1?")
+                                 .arg(folder.fileName()),
                        QMessageBox::Yes | QMessageBox::Cancel,
                        QMessageBox::Cancel) != QMessageBox::Yes)
     return false;
   if (!canCloseTabs())
     return false;
+
+  if (liveServer_) {
+    liveServer_->kill();
+    liveServer_->deleteLater();
+    liveServer_ = nullptr;
+    findChild<QAction *>("run.liveServer")->setText(tr("Start Live Server"));
+  }
 
   rememberSession();
   const bool reopenTerminal = terminal_ && terminalDock_->isVisible();
@@ -297,6 +416,8 @@ bool Workbench::switchWorkspace(const QString &path) {
     tabs_->removeTab(0);
     delete tab;
   }
+  pendingChangedFiles_.clear();
+  syncWatchedFiles();
 
   root_ = nextRoot;
   rememberWorkspace_ = true;
@@ -306,13 +427,14 @@ bool Workbench::switchWorkspace(const QString &path) {
   searchDock_->hide();
   sidebar_->setWorkspace(root_);
   activity_->setActiveView(sidebar_->isHidden() ? QString{} : "view.explorer");
-  restoreSession(false);
+  if (!root_.isEmpty())
+    restoreSession(false);
   if (!current())
     createTab({});
   updateTitle(current());
   applyTheme();
   commands_.refresh();
-  if (reopenTerminal)
+  if (reopenTerminal && !root_.isEmpty())
     toggleTerminal();
   return true;
 }
@@ -342,6 +464,7 @@ void Workbench::report(const QString &message) {
 
 DocumentTab *Workbench::createTab(FileState file) {
   auto *tab = new DocumentTab;
+  tab->setHandleWidth(8);
   tab->setChildrenCollapsible(false);
   tab->file = std::move(file);
   tab->primary = new EditorView;
@@ -373,6 +496,7 @@ void Workbench::attachTab(DocumentTab *tab) {
     bindView(tab, tab->secondary);
   tabs_->setCurrentIndex(tabs_->addTab(tab, titleFor(tab)));
   tab->active->setFocus();
+  syncWatchedFiles();
   updateTitle(tab);
   updateLanguage(tab);
 }
@@ -398,9 +522,7 @@ void Workbench::bindView(DocumentTab *tab, EditorView *view) {
           [this, tab] { updateTitle(tab); });
   connect(view, &EditorView::cursorChanged, this, [this, view] {
     if (current() && current()->active == view)
-      statusBar()->showMessage(tr("Line %1   Column %2")
-                                   .arg(view->cursorLine() + 1)
-                                   .arg(view->cursorColumn() + 1));
+      updateStatus();
   });
 }
 void Workbench::toggleSplit(DocumentTab *tab) {
@@ -448,7 +570,7 @@ void Workbench::pinSplit(DocumentTab *tab, bool left) {
     unpinSplit(false);
     splitTab(tab, left);
     pinnedTab_ = tab;
-    pinnedPane_ = new QTabWidget;
+    pinnedPane_ = new EditorTabs;
     pinnedPane_->setDocumentMode(true);
     pinnedPane_->setTabsClosable(true);
     auto *pinnedBar = pinnedPane_->tabBar();
@@ -546,6 +668,7 @@ void Workbench::moveTabToNewWindow(DocumentTab *tab) {
   tabs_->removeTab(tabs_->indexOf(tab));
   if (!tabs_->count())
     createTab({});
+  syncWatchedFiles();
   window->attachTab(tab);
   window->show();
   window->activateWindow();
@@ -577,20 +700,48 @@ bool Workbench::openFile(const QString &path) {
     closeTab(tabs_->indexOf(empty));
   return true;
 }
+void Workbench::updateStatus() {
+  auto *tab = current();
+  if (!documentStatus_ || !tab || !tab->active) return;
+  auto *view = tab->active;
+  documentStatus_->setText(tr("Line %1, Column %2    Spaces: %3    UTF-8    %4    %5")
+      .arg(view->cursorLine() + 1).arg(view->cursorColumn() + 1)
+      .arg(view->indentWidth()).arg(view->lineEnding()).arg(languageName(tab->file.path)));
+}
+void Workbench::updatePaneStyles() {
+  const auto obj = currentTheme();
+  const QColor panel(obj["panel"].toString());
+  const auto theme = colors(obj);
+  const QColor text = panel.lightnessF() > 0.52 ? QColor("#333333") : QColor("#eeeeee");
+  const QColor accent = obj["dark"].toBool() ? QColor("#1683cf") : QColor("#0068b5");
+  const auto style = [&](bool active) {
+    return QStringLiteral("QTabBar::tab { background: %1; color: %2; padding: 8px 12px; border-right: 1px solid %3; border-top: 2px solid transparent; }"
+      "QTabBar::tab:selected { background: %3; color: %4; border-top-color: %5; }"
+      "QTabBar::close-button { image: url(:/nebula/icons/tab-close.png); subcontrol-position: right; }"
+      "QTabBar::close-button:hover { background: %6; border-radius: 3px; }")
+      .arg(panel.name(), text.name(), theme.background.name(), theme.foreground.name(), active ? accent.name() : theme.muted.name(), theme.selection.name());
+  };
+  tabs_->tabBar()->setStyleSheet(style(!pinnedFocused_));
+  if (pinnedPane_) pinnedPane_->tabBar()->setStyleSheet(style(pinnedFocused_));
+}
 void Workbench::updateTitle(DocumentTab *tab) {
   if (!tab)
     return;
+  updatePaneStyles();
+  updateStatus();
   QString title = titleFor(tab);
   if (tab->primary->isModified())
     title += " •";
   int index = tabs_->indexOf(tab);
   if (index >= 0) {
     tabs_->setTabText(index, title);
-    tabs_->setTabToolTip(index, tab->file.path);
+    tabs_->setTabToolTip(index, tab->file.path +
+        (tab->primary->isModified() ? tr("\nUnsaved changes") : QString()));
   }
   if (tab == pinnedTab_) {
     pinnedPane_->setTabText(0, title);
-    pinnedPane_->setTabToolTip(0, tab->file.path);
+    pinnedPane_->setTabToolTip(0, tab->file.path +
+        (tab->primary->isModified() ? tr("\nUnsaved changes") : QString()));
   }
   if (tab == current())
     setWindowTitle(
@@ -652,6 +803,8 @@ bool Workbench::save(DocumentTab *tab) {
   const bool newPath = tab->file.path != file.path;
   tab->file = file;
   tab->file.diskHash = hash;
+  missingOnDiskPaths_.remove(file.path);
+  externalConflictPaths_.remove(file.path);
   tab->primary->setSavePoint();
   if (newPath) {
     tab->primary->setLanguageForPath(file.path);
@@ -659,6 +812,8 @@ bool Workbench::save(DocumentTab *tab) {
       tab->secondary->setLanguageForPath(file.path);
     updateLanguage(tab);
   }
+  syncWatchedFiles();
+  sidebar_->refreshSourceControl();
   updateTitle(tab);
   report(tr("Saved %1").arg(file.path));
   return true;
@@ -687,6 +842,7 @@ void Workbench::closeTab(int index) {
   delete tab;
   if (!tabs_->count())
     createTab({});
+  syncWatchedFiles();
 }
 
 void Workbench::setupCommands() {
@@ -747,6 +903,26 @@ void Workbench::setupCommands() {
     if (!path.isEmpty())
       switchWorkspace(path);
   });
+  add(file, "workspace.close", tr("Close Folder"), {},
+      [this] { switchWorkspace({}); }, [this] { return !root_.isEmpty(); });
+  add(tools, "run.file", tr("Run File"), QKeySequence("Ctrl+Alt+R"),
+      [this] { runFile(); }, hasTab);
+  auto hasWorkspace = [this] { return !root_.isEmpty(); };
+  add(tools, "tasks.configure", tr("Configure Project Tasks…"), {},
+      [this] { configureProjectTasks(); }, hasWorkspace);
+  add(tools, "tasks.build", tr("Build Project"), {},
+      [this] { runProjectTask("build"); }, hasWorkspace);
+  add(tools, "tasks.run", tr("Run Project"), {},
+      [this] { runProjectTask("run"); }, hasWorkspace);
+  add(tools, "run.liveServer", tr("Start Live Server"), {},
+      [this] { toggleLiveServer(); }, hasTab);
+  auto *runBar = addToolBar(tr("Run"));
+  runBar->setObjectName("runToolbar");
+  runBar->setMovable(false);
+  runBar->addAction(findChild<QAction *>("run.file"));
+  runBar->addAction(findChild<QAction *>("tasks.build"));
+  runBar->addAction(findChild<QAction *>("tasks.run"));
+  runBar->addAction(findChild<QAction *>("run.liveServer"));
   add(
       file, "file.save", tr("Save"), QKeySequence::Save,
       [this] { save(current()); }, hasTab);
@@ -766,10 +942,7 @@ void Workbench::setupCommands() {
           report(error);
           return;
         }
-        tab->primary->setTextUtf8(file.bytes);
-        file.bytes.clear();
-        tab->file = std::move(file);
-        tab->primary->setSavePoint();
+        applyLoadedFile(tab, std::move(file), true);
       },
       [this] { return current() && !current()->file.path.isEmpty(); });
   add(
@@ -819,6 +992,12 @@ void Workbench::setupCommands() {
          &EditorView::selectAll);
   action("edit.nextOccurrence", tr("Add Next Occurrence"),
          QKeySequence("Ctrl+D"), &EditorView::addNextOccurrence);
+  action("view.zoomIn", tr("Increase Editor Font Size"),
+         QKeySequence("Ctrl+="), &EditorView::zoomIn);
+  action("view.zoomOut", tr("Decrease Editor Font Size"),
+         QKeySequence("Ctrl+-"), &EditorView::zoomOut);
+  action("view.zoomReset", tr("Reset Editor Font Size"),
+         QKeySequence("Ctrl+0"), &EditorView::resetZoom);
   action("edit.fold", tr("Toggle Fold"), QKeySequence("Ctrl+Alt+["),
          &EditorView::toggleFold);
   add(
@@ -907,6 +1086,172 @@ void Workbench::requestLanguage(LanguageAction operation) {
   else
     lsp_->requestReferences(tab->file.path, offset);
 }
+
+void Workbench::syncWatchedFiles() {
+  if (!fileWatcher_)
+    return;
+  QSet<QString> wantedFiles;
+  QSet<QString> wantedDirs;
+  for (int i = 0; i < tabs_->count(); ++i) {
+    auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
+    if (tab->file.path.isEmpty())
+      continue;
+    if (QFileInfo::exists(tab->file.path))
+      wantedFiles.insert(tab->file.path);
+    const QString dir = QFileInfo(tab->file.path).absolutePath();
+    if (QFileInfo::exists(dir))
+      wantedDirs.insert(dir);
+  }
+  for (auto it = watchedFileTimes_.begin(); it != watchedFileTimes_.end();) {
+    if (!wantedFiles.contains(it.key())) {
+      watchedFileSizes_.remove(it.key());
+      it = watchedFileTimes_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const QString &path : wantedFiles) {
+    if (watchedFileTimes_.contains(path))
+      continue;
+    QFileInfo info(path);
+    info.refresh();
+    watchedFileTimes_.insert(path, info.lastModified());
+    watchedFileSizes_.insert(path, info.size());
+  }
+  const auto syncList = [this](const QStringList &current,
+                               const QSet<QString> &wanted) {
+    QStringList remove;
+    for (const QString &path : current) {
+      if (!wanted.contains(path))
+        remove.append(path);
+    }
+    if (!remove.isEmpty())
+      fileWatcher_->removePaths(remove);
+    QStringList add;
+    for (const QString &path : wanted) {
+      if (!current.contains(path))
+        add.append(path);
+    }
+    if (!add.isEmpty())
+      fileWatcher_->addPaths(add);
+  };
+  syncList(fileWatcher_->files(), wantedFiles);
+  syncList(fileWatcher_->directories(), wantedDirs);
+}
+
+void Workbench::pollWatchedFiles() {
+  bool foundChange = false;
+  for (int i = 0; i < tabs_->count(); ++i) {
+    auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
+    const QString path = tab->file.path;
+    if (path.isEmpty())
+      continue;
+    QFileInfo info(path);
+    info.refresh();
+    if (!info.exists()) {
+      if (!missingOnDiskPaths_.contains(path)) {
+        pendingChangedFiles_.insert(path);
+        foundChange = true;
+      }
+      continue;
+    }
+    if (missingOnDiskPaths_.contains(path) ||
+        !watchedFileTimes_.contains(path) ||
+        info.lastModified() != watchedFileTimes_.value(path) ||
+        info.size() != watchedFileSizes_.value(path, -1)) {
+      pendingChangedFiles_.insert(path);
+      foundChange = true;
+    }
+  }
+  if (foundChange)
+    fileChangeTimer_->start();
+}
+
+void Workbench::processChangedFiles() {
+  const QSet<QString> paths = std::exchange(pendingChangedFiles_, {});
+  if (paths.isEmpty())
+    return;
+  bool anyReloaded = false;
+  for (const QString &path : paths) {
+    DocumentTab *target = nullptr;
+    for (int i = 0; i < tabs_->count(); ++i) {
+      auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
+      if (tab->file.path == path) {
+        target = tab;
+        break;
+      }
+    }
+    if (!target)
+      continue;
+    if (!QFileInfo::exists(path)) {
+      externalConflictPaths_.remove(path);
+      if (!missingOnDiskPaths_.contains(path)) {
+        missingOnDiskPaths_.insert(path);
+        report(tr("%1 was removed from disk; your open buffer is preserved")
+                   .arg(QFileInfo(path).fileName()));
+      }
+      continue;
+    }
+    missingOnDiskPaths_.remove(path);
+    if (!fileWatcher_->files().contains(path))
+      fileWatcher_->addPath(path);
+    FileState diskFile;
+    QString error;
+    if (!loadFile(path, diskFile, error))
+      continue;
+    QFileInfo info(path);
+    info.refresh();
+    watchedFileTimes_.insert(path, info.lastModified());
+    watchedFileSizes_.insert(path, info.size());
+    if (diskFile.diskHash == target->file.diskHash) {
+      externalConflictPaths_.remove(path);
+      continue;
+    }
+    if (target->primary->isModified()) {
+      if (!externalConflictPaths_.contains(path)) {
+        externalConflictPaths_.insert(path);
+        report(tr("%1 changed on disk; your edits are preserved")
+                   .arg(QFileInfo(path).fileName()));
+      }
+      continue;
+    }
+    externalConflictPaths_.remove(path);
+    applyLoadedFile(target, std::move(diskFile), true);
+    anyReloaded = true;
+  }
+  // QFileSystemWatcher may drop a file watch after an atomic replacement.
+  // Rebuild the file and directory watches after every event, including
+  // deletion, so a later recreation is observed as well.
+  syncWatchedFiles();
+  if (anyReloaded)
+    sidebar_->refreshSourceControl();
+}
+
+void Workbench::applyLoadedFile(DocumentTab *tab, FileState file,
+                                bool preserveCursor) {
+  const qsizetype primaryLine = tab->primary->cursorLine();
+  const qsizetype primaryColumn = tab->primary->cursorColumn();
+  const qsizetype secondaryLine =
+      tab->secondary ? tab->secondary->cursorLine() : 0;
+  const qsizetype secondaryColumn =
+      tab->secondary ? tab->secondary->cursorColumn() : 0;
+
+  tab->primary->setTextUtf8(file.bytes);
+  if (tab->secondary)
+    tab->secondary->shareDocumentFrom(*tab->primary);
+  file.bytes.clear();
+  tab->file = std::move(file);
+  tab->primary->setSavePoint();
+  if (preserveCursor) {
+    tab->primary->goToLineColumn(primaryLine, primaryColumn);
+    if (tab->secondary)
+      tab->secondary->goToLineColumn(secondaryLine, secondaryColumn);
+  }
+  if (tab->languageService)
+    lsp_->changeDocument(tab->file.path,
+                         QString::fromUtf8(tab->primary->textUtf8()));
+  updateTitle(tab);
+}
 void Workbench::showFind() {
   if (!findDock_->widget()) {
     auto *bar = new QWidget;
@@ -987,6 +1332,153 @@ void Workbench::goToLine() {
   view->goToLineColumn(line - 1, colOk && column >= 1 ? column - 1 : 0);
   view->setFocus();
 }
+void Workbench::configureProjectTasks() {
+  if (root_.isEmpty())
+    return;
+  const auto tasks = readJson(storagePath("project-tasks.json"));
+  const auto project = tasks.value(root_).toObject();
+  QDialog dialog(this);
+  dialog.setWindowTitle(tr("Configure Project Tasks"));
+  auto *layout = new QFormLayout(&dialog);
+  auto *build = new QLineEdit(project.value("build").toString(), &dialog);
+  auto *run = new QLineEdit(project.value("run").toString(), &dialog);
+  auto *directory = new QLineEdit(project.value("directory").toString(), &dialog);
+  build->setObjectName("projectBuildCommand");
+  run->setObjectName("projectRunCommand");
+  directory->setObjectName("projectWorkingDirectory");
+  directory->setPlaceholderText(tr("Workspace folder"));
+  layout->addRow(tr("Build command:"), build);
+  layout->addRow(tr("Run command:"), run);
+  layout->addRow(tr("Working directory:"), directory);
+  auto *hint = new QLabel(tr("Commands run in your shell. A relative working directory is resolved from the workspace."), &dialog);
+  hint->setWordWrap(true);
+  layout->addRow(hint);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+  connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addRow(buttons);
+  if (dialog.exec() != QDialog::Accepted)
+    return;
+  auto updated = tasks;
+  updated.insert(root_, QJsonObject{{"build", build->text()}, {"run", run->text()},
+                                   {"directory", directory->text()}});
+  QString error;
+  if (!writeJson(storagePath("project-tasks.json"), updated, error))
+    report(error);
+}
+
+void Workbench::runProjectTask(const QString &kind) {
+  const auto project = readJson(storagePath("project-tasks.json")).value(root_).toObject();
+  const QString command = project.value(kind).toString().trimmed();
+  if (command.isEmpty()) {
+    report(tr("Configure a %1 command in Tools → Configure Project Tasks.").arg(kind));
+    return;
+  }
+  const QString requested = project.value("directory").toString().trimmed();
+  const QString directory = requested.isEmpty() ? root_ : QDir(root_).absoluteFilePath(requested);
+  if (!QFileInfo(directory).isDir()) {
+    report(tr("Project task directory does not exist: %1").arg(directory));
+    return;
+  }
+  if (!terminalDock_->isVisible())
+    toggleTerminal();
+  if (terminal_)
+    terminal_->sendCommand("(\ncd " + shellQuote(directory) + " || exit\n" + command + "\n)");
+}
+
+void Workbench::runFile() {
+  auto *tab = current();
+  if (!tab || ((tab->file.path.isEmpty() || tab->primary->isModified()) && !save(tab)))
+    return;
+  const QString path = tab->file.path;
+  const QString ext = QFileInfo(path).suffix().toLower();
+  const QString quoted = shellQuote(path);
+  QString command;
+  if (ext == "py")
+    command = "python3 " + quoted;
+  else if (ext == "js" || ext == "mjs" || ext == "cjs")
+    command = "node " + quoted;
+  else if (ext == "sh")
+    command = "sh " + quoted;
+  else if (ext == "c" || ext == "cpp" || ext == "cc" || ext == "cxx") {
+    const QString compiler = ext == "c" ? "cc" : "c++";
+    command = "( nebula_exe=$(mktemp \"${TMPDIR:-/tmp}/nebula-run.XXXXXX\") || exit; "
+              "trap 'rm -f \"$nebula_exe\"' EXIT; " + compiler + " " + quoted +
+              " -o \"$nebula_exe\" && \"$nebula_exe\" )";
+  } else {
+    report(tr("Run supports Python, JavaScript, shell, C, and C++ files."));
+    return;
+  }
+  if (!terminalDock_->isVisible())
+    toggleTerminal();
+  if (terminal_)
+    terminal_->sendCommand(command);
+}
+
+void Workbench::toggleLiveServer() {
+  if (liveServer_) {
+    liveServer_->kill();
+    liveServer_->deleteLater();
+    liveServer_ = nullptr;
+    findChild<QAction *>("run.liveServer")->setText(tr("Start Live Server"));
+    report(tr("Live Server stopped"));
+    return;
+  }
+  auto *tab = current();
+  if (!tab || ((tab->file.path.isEmpty() || tab->primary->isModified()) && !save(tab)))
+    return;
+  const QFileInfo file(tab->file.path);
+  if (file.suffix().compare("html", Qt::CaseInsensitive) != 0 &&
+      file.suffix().compare("htm", Qt::CaseInsensitive) != 0) {
+    report(tr("Open an HTML file to start Live Server."));
+    return;
+  }
+  const QString base = !root_.isEmpty() &&
+      (file.absoluteFilePath().startsWith(root_ + '/')) ? root_ : file.absolutePath();
+  QFile script(":/nebula/live_server.py");
+  if (!script.open(QIODevice::ReadOnly)) {
+    report(tr("Live Server script is unavailable."));
+    return;
+  }
+  auto *process = new QProcess(this);
+  liveServer_ = process;
+  findChild<QAction *>("run.liveServer")->setText(tr("Stop Live Server"));
+  const QString relative = QDir(base).relativeFilePath(file.absoluteFilePath());
+  connect(process, &QProcess::readyReadStandardOutput, this, [this, process, relative] {
+    if (!process->canReadLine())
+      return;
+    bool ok = false;
+    const int port = QString::fromUtf8(process->readLine()).trimmed().toInt(&ok);
+    if (!ok)
+      return;
+    QUrl url;
+    url.setScheme("http");
+    url.setHost("127.0.0.1");
+    url.setPort(port);
+    url.setPath('/' + relative);
+    QDesktopServices::openUrl(url);
+    report(tr("Live Server running at %1").arg(url.toString()));
+  });
+  connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
+    if (liveServer_ == process) {
+      report(tr("Live Server could not start: %1").arg(process->errorString()));
+      liveServer_ = nullptr;
+      findChild<QAction *>("run.liveServer")->setText(tr("Start Live Server"));
+      process->deleteLater();
+    }
+  });
+  connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+          [this, process](int, QProcess::ExitStatus) {
+            if (liveServer_ == process) {
+              liveServer_ = nullptr;
+              findChild<QAction *>("run.liveServer")->setText(tr("Start Live Server"));
+              report(tr("Live Server stopped"));
+              process->deleteLater();
+            }
+          });
+  process->start("python3", {"-u", "-c", QString::fromUtf8(script.readAll()), base});
+}
+
 void Workbench::toggleTerminal() {
   if (terminalDock_->isVisible()) {
     terminalDock_->hide();
@@ -1091,15 +1583,14 @@ void Workbench::applyTheme() {
   setPalette(p);
   sidebar_->setColors(panel, sidebarText, accent);
   activity_->setColors(panel, sidebarText, accent);
-  tabs_->tabBar()->setStyleSheet(
-      QStringLiteral("QTabBar::tab { background: %1; color: %2; padding: 6px "
-                     "10px; border-top: 2px solid transparent; }"
-                     "QTabBar::tab:selected { background: %3; color: %4; "
-                     "border-top-color: %5; }")
-          .arg(panel.name(), sidebarText.name(), theme.background.name(),
-               theme.foreground.name(), accent.name()));
-  if (pinnedPane_)
-    pinnedPane_->tabBar()->setStyleSheet(tabs_->tabBar()->styleSheet());
+  if (auto *toolbar = findChild<QToolBar *>("runToolbar"))
+    toolbar->setStyleSheet(QStringLiteral(
+        "QToolBar { background: %1; border: 0; spacing: 5px; padding: 4px 8px; }"
+        "QToolButton { color: %2; background: transparent; border: 0; "
+        "border-radius: 4px; padding: 5px 10px; }"
+        "QToolButton:hover { background: %3; }")
+        .arg(panel.name(), sidebarText.name(), theme.selection.name()));
+  updatePaneStyles();
 
   for (auto *v : editorArea_->findChildren<EditorView *>()) {
     v->setTheme(theme);
