@@ -33,6 +33,7 @@ public:
   EditorView *active = nullptr;
   QTimer *sync = nullptr;
   bool languageService = false;
+  bool fileMissing = false;
 };
 
 class Workbench final : public QMainWindow {
@@ -109,10 +110,10 @@ private:
   QDockWidget *languageDock_;
   QDockWidget *findDock_;
   QDockWidget *searchDock_;
+  QFileSystemWatcher *fileWatcher_ = nullptr;
   TerminalSession *terminal_ = nullptr;
   QProcess *liveServer_ = nullptr;
 
-  QFileSystemWatcher *fileWatcher_ = nullptr;
   QTimer *fileChangeTimer_ = nullptr;
   QTimer *filePollTimer_ = nullptr;
   QSet<QString> pendingChangedFiles_;

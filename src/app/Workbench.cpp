@@ -189,15 +189,18 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
             const QString oldPrefix = oldNorm + '/';
             for (int i = 0; i < tabs_->count(); ++i) {
               auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
-              if (tab->file.path == oldNorm) {
-                tab->file.path = newNorm;
-                tab->primary->setLanguageForPath(newNorm);
+              if (tab->file.path == oldNorm ||
+                  tab->file.path.startsWith(oldPrefix)) {
+                const QString previousPath = tab->file.path;
+                const QString updatedPath =
+                    tab->file.path == oldNorm
+                        ? newNorm
+                        : newNorm + tab->file.path.mid(oldNorm.size());
+                lsp_->closeDocument(previousPath);
+                tab->file.path = updatedPath;
+                tab->primary->setLanguageForPath(updatedPath);
                 if (tab->secondary)
-                  tab->secondary->setLanguageForPath(newNorm);
-                updateLanguage(tab);
-                updateTitle(tab);
-              } else if (tab->file.path.startsWith(oldPrefix)) {
-                tab->file.path = newNorm + tab->file.path.mid(oldNorm.size());
+                  tab->secondary->setLanguageForPath(updatedPath);
                 updateLanguage(tab);
                 updateTitle(tab);
               }
@@ -209,11 +212,13 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
     const QString prefix = norm + '/';
     for (int i = tabs_->count() - 1; i >= 0; --i) {
       auto *tab = static_cast<DocumentTab *>(tabs_->widget(i));
-      if ((tab->file.path == norm || tab->file.path.startsWith(prefix)) &&
-          !tab->primary->isModified()) {
-        closeTab(i);
+      if (tab->file.path == norm || tab->file.path.startsWith(prefix)) {
+        tab->fileMissing = true;
+        updateTitle(tab);
+        report(tr("File was deleted: %1").arg(tab->file.path));
       }
     }
+    syncWatchedFiles();
   });
   addDockWidget(Qt::LeftDockWidgetArea, sidebar_);
   setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
@@ -235,10 +240,10 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
   searchDock_ = dock(tr("Find in Files"), Qt::BottomDockWidgetArea, findInFiles_);
   searchDock_->hide();
   connect(findInFiles_, &FindInFilesPanel::matchActivated, this,
-          [this](const QString &path, int line, int column) {
+          [this](const QString &path, int line, int byteColumn) {
             if (!openFile(path) || !current())
               return;
-            current()->active->goToLineColumn(line, column);
+            current()->active->goToLineByteColumn(line, byteColumn);
             current()->active->setFocus();
           });
   lsp_ = new LspClient(this);
@@ -356,6 +361,7 @@ Workbench::Workbench(const QString &root, bool restoreWorkspace)
   }
   applyTheme();
   updateTitle(current());
+  syncWatchedFiles();
   commands_.refresh();
 }
 
@@ -432,6 +438,7 @@ bool Workbench::switchWorkspace(const QString &path) {
   if (!current())
     createTab({});
   updateTitle(current());
+  syncWatchedFiles();
   applyTheme();
   commands_.refresh();
   if (reopenTerminal && !root_.isEmpty())
@@ -499,6 +506,7 @@ void Workbench::attachTab(DocumentTab *tab) {
   syncWatchedFiles();
   updateTitle(tab);
   updateLanguage(tab);
+  syncWatchedFiles();
 }
 void Workbench::updateLanguage(DocumentTab *tab) {
   tab->languageService = !root_.isEmpty() &&
@@ -730,6 +738,8 @@ void Workbench::updateTitle(DocumentTab *tab) {
   updatePaneStyles();
   updateStatus();
   QString title = titleFor(tab);
+  if (tab->fileMissing)
+    title += tr(" (Missing)");
   if (tab->primary->isModified())
     title += " •";
   int index = tabs_->indexOf(tab);
@@ -812,6 +822,7 @@ bool Workbench::save(DocumentTab *tab) {
       tab->secondary->setLanguageForPath(file.path);
     updateLanguage(tab);
   }
+  tab->fileMissing = false;
   syncWatchedFiles();
   sidebar_->refreshSourceControl();
   updateTitle(tab);
@@ -861,6 +872,7 @@ void Workbench::setupCommands() {
   add(help, "help.credits", tr("Credits"), {}, [this] {
     QMessageBox credits(QMessageBox::NoIcon, tr("Nebula Code Credits"),
                         tr("Project owner — @saikrishna488\n"
+                           "Contributor — @Rakshith4529\n"
                            "Development assistance — Codex (GPT-6.2 Sol)"),
                         QMessageBox::Ok, this);
     credits.setTextFormat(Qt::PlainText);
@@ -1187,12 +1199,16 @@ void Workbench::processChangedFiles() {
       externalConflictPaths_.remove(path);
       if (!missingOnDiskPaths_.contains(path)) {
         missingOnDiskPaths_.insert(path);
+        target->fileMissing = true;
+        updateTitle(target);
         report(tr("%1 was removed from disk; your open buffer is preserved")
                    .arg(QFileInfo(path).fileName()));
       }
       continue;
     }
     missingOnDiskPaths_.remove(path);
+    target->fileMissing = false;
+    updateTitle(target);
     if (!fileWatcher_->files().contains(path))
       fileWatcher_->addPath(path);
     FileState diskFile;

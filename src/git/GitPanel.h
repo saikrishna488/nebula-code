@@ -46,10 +46,13 @@ private:
     QPushButton *stagedDiff_;
     QPushButton *unstagedDiff_;
     QPushButton *commit_;
+    QTimer *statusRefreshTimer_;
     QList<GitEntry> entries_;
     QFileSystemWatcher *watcher_;
     QTimer *refreshTimer_;
     bool pendingRefresh_ = false;
+    QString diffPath_;
+    bool diffStaged_ = false;
 };
 
 }
